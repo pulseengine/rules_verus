@@ -1,1 +1,2 @@
 verus-strip (build, test)
+hostname-scan
