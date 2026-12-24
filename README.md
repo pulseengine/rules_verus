@@ -217,6 +217,40 @@ bazel run //tools/verus-strip:verus-strip -- input.rs -o output.rs
 bazel run //tools/verus-strip:verus-strip -- --check src/ plain/
 ```
 
+### Finding contracts that say too little
+
+`tools/verus-gap` asks Verus, for each executable function, whether two
+outcomes that both satisfy the contract for the same input must be equal. It
+lists the functions where they need not be, with the open parts:
+
+```bash
+cargo run --manifest-path tools/verus-gap/Cargo.toml -- \
+  --verus /path/to/verus --root src --lib lib.rs --out /tmp/gap
+```
+
+It is a report, not a gate. It cannot see a contract that is exact but wrong,
+and an open contract is not always a mistake.
+Verus uses the contract as it understands it. Only for functions with `&mut`
+arguments the tool copies the clauses, and only if it knows every form in them;
+otherwise the function is listed as "not asked" with the reason.
+
+Types are looked up by name; a name that can mean two types is compared as a
+whole value. The compiler confirms each name and field list the tool relies on.
+If an import or a macro gives a name another meaning, the function is listed as
+"not asked". Changes through interior mutability are not seen.
+
+A contract is judged as seen from the function's own module, where the bodies
+of `closed` spec functions are visible. An implementation of a trait function is
+asked with the clauses of both.
+
+Places it does not look at are listed too: macros that may contain functions,
+default bodies in traits, assumed contracts, and contracts of constants or in
+attributes. Functions inside a function body, `include!` files, code switched off
+by `cfg`, and trait functions without a body are left out without a line.
+
+A function that is loose on purpose gets `// verus-gap: open because <reason>`
+directly above it.
+
 ## Kiln Integration Example
 
 Verifying Kiln's safety-critical `StaticVec` bounded collection:
