@@ -17,6 +17,8 @@ jobs:
     name: verus-strip (build, test)
     # Fail-closed fork guard: fork PRs run on a hosted runner, never self-hosted.
     runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted","linux","x64","light"]') || 'ubuntu-24.04' }}
+    # The slowest of ten successful runs took 0.9 minutes; a hung job must not hold a runner for hours.
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: tools/verus-strip
