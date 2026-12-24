@@ -319,7 +319,6 @@ verus_strip_test(
 | macOS x86_64 | Supported |
 | macOS aarch64 | Supported |
 | Linux x86_64 | Supported |
-| Windows x86_64 | Supported |
 
 ## How It Works
 
