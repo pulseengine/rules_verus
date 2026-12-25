@@ -4,8 +4,9 @@
 use std::process::Command;
 use verus_gap::Crate;
 
+/// Asked for at run time: with a shared target folder the path from the build can be another copy.
 fn fixtures() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+    std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("tests/fixtures")
 }
 
 /// (line of the function, expected text) for every `// expect:` comment.
@@ -42,6 +43,7 @@ fn every_function_is_found_and_every_question_has_a_line() {
 #[test]
 #[ignore = "needs the Verus binary in VERUS_GAP_VERUS"]
 fn the_report_matches_the_written_verdicts() {
+    println!("fixtures: {}", fixtures().display());
     compare("contracts.rs");
     let mut folders: Vec<_> = std::fs::read_dir(fixtures()).unwrap().map(|e| e.unwrap()).filter(|e| e.path().is_dir()).collect();
     folders.sort_by_key(|e| e.path());
