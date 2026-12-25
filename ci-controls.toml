@@ -9,3 +9,11 @@ run     = "cd tools/verus-strip && cargo test --locked --no-fail-fast"
 plant   = "ci-controls/verus-strip-failing-test"
 stderr_or_stdout_matches = "planted failure: the Test step must go red"
 timeout = 900
+
+[[control]]
+id      = "verus-gap-wrong-verdict"
+check   = "verus-gap (test with Verus)"
+run     = "tools/verus-gap/test-with-verus.sh"
+plant   = "ci-controls/verus-gap-wrong-verdict"
+stderr_or_stdout_matches = "planted_open"
+timeout = 900
