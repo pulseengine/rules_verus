@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 fn fixtures_dir() -> PathBuf {
     // When run via cargo test, CARGO_MANIFEST_DIR is the crate root.
+    // Asked for at run time: with a shared target folder the path from the build can be another copy.
     // When run via bazel test, we look relative to the runfiles.
-    let cargo_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let cargo_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default()).join("tests/fixtures");
     if cargo_dir.exists() {
         return cargo_dir;
     }
