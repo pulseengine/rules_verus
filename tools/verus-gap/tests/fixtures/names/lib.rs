@@ -38,7 +38,7 @@ mod by_local_glob {
     use vstd::prelude::*;
     use crate::a::*;
     verus! {
-    // expect: exact
+    // expect: no second outcome found
     pub fn one(n: u32) -> (r: Pair) ensures r.x == n { Pair { x: n } }
     // expect: open result.l
     pub fn gen(n: u8) -> (r: Gen<u8>) ensures r.t == n { Gen { t: n, l: Vec::new() } }

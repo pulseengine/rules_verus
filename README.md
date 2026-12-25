@@ -228,16 +228,29 @@ cargo run --manifest-path tools/verus-gap/Cargo.toml -- \
   --verus /path/to/verus --root src --lib lib.rs --out /tmp/gap
 ```
 
-It is a report, not a gate. It cannot see a contract that is exact but wrong,
-and an open contract is not always a mistake.
+It is a report, not a gate, and an open contract is not always a mistake. For
+the other functions it says "no second outcome found". That is no proof that the
+contract is right: it may allow one outcome, but the wrong one, or the tool may
+have missed a second one.
+
 Verus uses the contract as it understands it. Only for functions with `&mut`
-arguments the tool copies the clauses, and only if it knows every form in them;
-otherwise the function is listed as "not asked" with the reason.
+arguments the tool copies the clauses, and only if it knows every form in them.
+Otherwise the function is listed as "not asked" with the reason. The same goes
+for a function
+
+- that exists only under a `cfg` the tool cannot decide, such as a target;
+- with an argument of a type the tool cannot see into, also behind `&`;
+- with a type parameter bounded by a trait that could let it change something
+  (`Copy`, `Clone`, comparisons and the like are fine);
+- where an import or a macro gives a name another meaning.
 
 Types are looked up by name; a name that can mean two types is compared as a
 whole value. The compiler confirms each name and field list the tool relies on.
-If an import or a macro gives a name another meaning, the function is listed as
-"not asked". Changes through interior mutability are not seen.
+Arrays, vectors and strings are compared with the `view` of vstd, not with one
+the crate defines itself.
+
+What a function changes outside its arguments is not seen, for example in a
+static, or in a register whose address is a number.
 
 A contract is judged as seen from the function's own module, where the bodies
 of `closed` spec functions are visible. An implementation of a trait function is

@@ -23,8 +23,9 @@ A function that is loose on purpose gets a comment directly above it:
 exit codes: 0 the report is complete (open contracts do not change this)
             2 no report: wrong usage, unreadable source, or Verus did not answer";
 
-/// Printed with every report, because "exact" is easily read as "right".
-const LIMIT: &str = "\"exact\" is never proof that a contract is right: it only means that the contract allows one outcome.";
+const NO_SECOND: &str = "no second outcome found";
+/// Printed with every report, because the verdict is easily read as "right".
+const LIMIT: &str = "\"no second outcome found\" is never proof that a contract is right, and the tool may have missed one: see its limits in the README.";
 
 struct Args {
     verus: PathBuf,
@@ -199,7 +200,7 @@ fn run(a: &Args) -> Result<(), String> {
                 Origin::Check(_) => false,
             };
         }
-        // Every question must have been answered: a lost one must not look exact.
+        // Every question must have been answered: a lost one must not look answered.
         let failed: HashSet<_> = got.not_same.iter().chain(got.open.keys()).chain(&got.slow).copied().collect();
         let refuted = failed.len() + got.possible.union(&got.slow_possible).count();
         let (v, e) = ans.results.unwrap();
@@ -219,7 +220,7 @@ fn run(a: &Args) -> Result<(), String> {
 fn word(v: &Verdict) -> &'static str {
     match v {
         Verdict::Unasked => "unasked",
-        Verdict::Exact => "exact",
+        Verdict::NoSecond => NO_SECOND,
         Verdict::Open(_) => "open",
         Verdict::Contradictory => "contradictory",
         Verdict::NotFinished => "not finished",
@@ -242,7 +243,7 @@ fn report(a: &Args, krate: &Crate) -> Result<(), String> {
             Verdict::CouldNotAsk(e) => e.clone(),
             _ => String::new(),
         };
-        if f.verdict != Verdict::Exact && f.verdict != Verdict::OutOfReach {
+        if f.verdict != Verdict::NoSecond && f.verdict != Verdict::OutOfReach {
             let t = if f.trusted { " [body not checked]" } else { "" };
             println!("{w}\t{}:{}\t{}{t}\t{detail}", f.file.display(), f.line, f.name);
         }
@@ -256,8 +257,8 @@ fn report(a: &Args, krate: &Crate) -> Result<(), String> {
     let sum: Vec<String> = count
         .iter()
         .map(|(k, v)| {
-            let unchecked = krate.functions.iter().filter(|f| f.trusted && f.verdict == Verdict::Exact).count();
-            if *k == "exact" && unchecked > 0 { format!("{v} exact ({unchecked} of them: body not checked)") } else { format!("{v} {k}") }
+            let unchecked = krate.functions.iter().filter(|f| f.trusted && f.verdict == Verdict::NoSecond).count();
+            if *k == NO_SECOND && unchecked > 0 { format!("{v} {k} ({unchecked} of them: body not checked)") } else { format!("{v} {k}") }
         })
         .collect();
     println!("{} functions: {}", krate.functions.len(), sum.join(", "));
