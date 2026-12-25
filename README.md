@@ -261,6 +261,11 @@ default bodies in traits, assumed contracts, and contracts of constants or in
 attributes. Functions inside a function body, `include!` files, code switched off
 by `cfg`, and trait functions without a body are left out without a line.
 
+Before a change to the tool is merged: run the version before it and the new one
+on the same set of real code, compare the verdicts (`--json`), and explain every
+difference. The fixtures alone do not show a question that Verus stops
+understanding.
+
 A function that is loose on purpose gets `// verus-gap: open because <reason>`
 directly above it.
 

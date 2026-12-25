@@ -45,7 +45,7 @@ fn the_report_matches_the_written_verdicts() {
     compare("contracts.rs");
     let mut folders: Vec<_> = std::fs::read_dir(fixtures()).unwrap().map(|e| e.unwrap()).filter(|e| e.path().is_dir()).collect();
     folders.sort_by_key(|e| e.path());
-    assert!(folders.len() >= 3);
+    assert!(folders.len() >= 4);
     for f in folders {
         compare(&format!("{}/lib.rs", f.file_name().to_str().unwrap()));
     }
@@ -315,7 +315,7 @@ fn a_clause_with_an_unknown_form_is_not_copied() {
         assert!(!ask("x: &mut u64, p: u64, o: Option<u64>", bad).contains("gap_same"), "{bad}");
     }
     for (good, copy) in [
-        ("*x == *old(x) + r, r < LIMIT", "* gap_in_x_post1 == * (gap_in_x_pre) + gap_r1 , gap_r1 < LIMIT"),
+        ("*x == *old(x) + r, r < LIMIT", "* gap_in_x_post1 == * gap_in_x_pre + gap_r1 , gap_r1 < LIMIT"),
         ("r > 1 ==> p > 1 ==> *x < 100", "gap_r1 > 1 == > (gap_in_p > 1 == > * gap_in_x_post1 < 100 )"),
         ("*x == 1, !(r > 1 ==> p > 1 ==> p < 100) ==> p > 7 ==> p > 8", "== > (gap_in_p > 7 == > gap_in_p > 8 )"),
         ("*x == 1, forall|k: int| #[trigger] p.at(k) == r", "# [trigger ] gap_in_p . at (k ) == gap_r1"),
@@ -439,4 +439,57 @@ fn a_type_the_tool_cannot_see_into_is_not_asked_behind_a_reference_either() {
     for lib in ["pub fn f<W>(w: W) -> (r: bool) ensures r { true }", "pub fn f<W: Copy>(w: W) -> (r: bool) ensures r { true }", "pub fn f<W>(w: Vec<W>) -> (r: bool) where W: Clone + Copy ensures r { true }", "pub fn f<W>(w: &W) -> (r: bool) ensures r { true }"] {
         assert!(generated("copy", &[("lib.rs", &format!("verus! {{ {lib} }}"))]).unwrap().contains("gap_same"), "{lib}");
     }
+}
+
+/// A bound may stand on the method, on the implementation, or on another parameter.
+#[test]
+fn a_bound_counts_wherever_it_stands() {
+    let bus = "pub trait Bus { fn write(&self, v: u32); } pub struct D<B> { pub bus: B }";
+    for f in [
+        "impl<B> D<B> { pub fn f(&self) -> (r: bool) where B: Bus ensures r { true } }",
+        "impl<B> D<B> { pub fn f(&self) -> (r: bool) where Self: Stop ensures r { true } }",
+        "impl<B> D<B> { pub fn f<H: Handler<B>>(&self) -> (r: bool) ensures r { true } }",
+        "impl<B> D<B> where D<B>: Stop { pub fn f(&self) -> (r: bool) ensures r { true } }",
+    ] {
+        assert!(!generated("bound", &[("lib.rs", &format!("verus! {{ {bus} {f} }}"))]).unwrap().contains("gap_same"), "{f}");
+    }
+}
+
+/// `x@` on `&T` can reach another method than on `&mut T`, so the copy names the value itself.
+#[test]
+fn a_copied_clause_calls_the_same_method() {
+    let q = |clause: &str| generated("method", &[("lib.rs", &format!("verus! {{ pub fn f(x: &mut Vec<u8>) ensures {clause} {{ }} }}"))]).unwrap();
+    let g = q("x@ == old(x)@, x.len() == old(x).len(), *x == *old(x), same(x), x.a == 1, x == old(x), x[0] == old(x)[0], x->a == 1");
+    for want in ["(*gap_in_x_post1)@==(*gap_in_x_pre)@", "(*gap_in_x_post1).len()==(*gap_in_x_pre).len()", "*gap_in_x_post1==*gap_in_x_pre", "same(gap_in_x_post1)", "(*gap_in_x_post1)[0]==(*gap_in_x_pre)[0]", "(*gap_in_x_post1)->a"] {
+        assert!(g.replace(' ', "").contains(want), "{want}: {g}");
+    }
+    for bad in ["(x)@ == old(x)@", "({ let y = x; y@ }) == old(x)@", "(match x { y => y@ }) == old(x)@", "(if true { x } else { x })@ == x@", "f(&x)", "(old(x))@ == x@", "x matches y ==> y@ == x@", "x + 1 == 2", "x < old(x)", "x =~= old(x)", "-x == 1"] {
+        assert!(!q(bad).contains("gap_same"), "{bad}");
+    }
+}
+
+/// `Uart` alone means `Uart<Regs>`.
+#[test]
+fn defaults_of_type_parameters_are_looked_at() {
+    let regs = "#[verifier::external_body] pub struct Regs { base: NonNull<u32> }";
+    for t in ["pub struct U<R = Regs> { r: R }", "pub enum U<R = Regs> { A(R) }", "pub struct V<R> { r: R } pub type U<R = Regs> = V<R>;"] {
+        let g = generated("default", &[("lib.rs", &format!("verus! {{ {regs} {t} pub fn f(x: &U) -> (r: bool) ensures r {{ true }} }}"))]).unwrap();
+        assert!(!g.contains("gap_same"), "{t}");
+    }
+}
+
+/// A constant is known only where a type takes a constant.
+#[test]
+fn a_constant_does_not_stand_in_for_a_type() {
+    let q = |lib: &str| generated("constant", &[("lib.rs", &format!("make!(UART); pub mod m {{ verus! {{ pub const UART: usize = 5; }} }} verus! {{ pub struct B<T, const N: usize> {{ pub a: [T; N] }} {lib} }}"))]).unwrap();
+    assert!(!q("pub fn f(x: &UART) -> (r: bool) ensures r { true }").contains("gap_same"));
+    assert!(!q("pub fn f(x: &B<UART, 3>) -> (r: bool) ensures r { true }").contains("gap_same"));
+    assert!(q("pub fn f(x: &B<u8, UART>) -> (r: bool) ensures r { true }").contains("gap_same"));
+}
+
+/// The compiler confirms the traits in bounds and the plain types as well.
+#[test]
+fn well_known_names_are_confirmed() {
+    let g = generated("known", &[("lib.rs", "channel!(Debug); verus! { pub fn f<D: Debug>(d: &D, b: u8) -> (r: bool) ensures r { true } }")]).unwrap();
+    assert!(g.contains("use core::fmt::Debug") && g.contains("use core::primitive::u8"), "{g}");
 }

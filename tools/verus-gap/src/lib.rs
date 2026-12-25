@@ -125,10 +125,21 @@ struct StructInfo {
     fields: Option<Vec<(String, Type, bool)>>,
     module: Vec<String>,
     parameters: Parameters,
-    /// Types of all fields, also of the variants of an enum and of a type Verus takes on trust.
+    const_at: Vec<bool>,
+    /// Types of all fields and defaults of parameters, also of the variants of an enum and of a type Verus takes on trust.
     inside: Vec<Type>,
     /// A proof function that compiles only if `fields` are all fields.
     complete: String,
+}
+
+/// `type` names: what they stand for.
+#[derive(Debug, Clone)]
+struct Alias {
+    to: Type,
+    module: Vec<String>,
+    parameters: Parameters,
+    const_at: Vec<bool>,
+    defaults: Vec<Type>,
 }
 
 /// Something the tool read from the source text and the compiler has to confirm.
@@ -178,7 +189,7 @@ pub struct Crate {
     modules: Vec<Module>,
     sources: BTreeMap<PathBuf, String>,
     types: HashMap<String, StructInfo>,
-    aliases: HashMap<String, (Type, Vec<String>, Parameters)>,
+    aliases: HashMap<String, Alias>,
     /// Trait functions with an ensures clause.
     trait_ensures: HashSet<(String, String)>,
     checks: Vec<Check>,
@@ -197,7 +208,6 @@ struct Names {
     /// Names of imports under another name, and of generic parameters.
     other: HashSet<String>,
     modules: HashSet<String>,
-    consts: HashSet<String>,
 }
 
 /// Types of the standard libraries and of vstd that the tool knows, and where they live.
@@ -221,15 +231,17 @@ const PLAIN: [&str; 18] = [
     "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "int", "isize", "nat", "u8", "u16", "u32", "u64", "u128", "usize",
 ];
 
+fn plain_path(name: &str) -> String {
+    let home = if matches!(name, "int" | "nat") { "vstd::prelude" } else { "core::primitive" };
+    format!("{home}::{name}")
+}
+
 fn is_std(name: &str) -> bool {
     STD_TYPES.iter().any(|s| s.0 == name)
 }
 
 impl Names {
     fn note(&mut self, item: &Item) {
-        if let Item::Const(c) = item {
-            self.consts.insert(c.ident.to_string());
-        }
         let (attrs, name, generics) = match item {
             Item::Struct(x) => (&x.attrs, Some(&x.ident), Some(&x.generics)),
             Item::Enum(x) => (&x.attrs, Some(&x.ident), Some(&x.generics)),
@@ -288,11 +300,12 @@ impl Names {
             })
     }
 
-    fn harmless(&self, name: &str) -> bool {
-        HARMLESS.contains(&name)
-            && !self.declared.contains_key(name)
+    /// Where a trait of `HARMLESS` lives, if the name can mean no other.
+    fn harmless(&self, name: &str) -> Option<&'static str> {
+        let known = !self.declared.contains_key(name)
             && !self.other.contains(name)
-            && self.imported.iter().all(|(first, n)| n != name || (matches!(first.as_str(), "std" | "core" | "alloc" | "vstd") && !self.modules.contains(first)))
+            && self.imported.iter().all(|(first, n)| n != name || (matches!(first.as_str(), "std" | "core" | "alloc" | "vstd") && !self.modules.contains(first)));
+        HARMLESS.iter().find(|h| known && h.0 == name).map(|h| h.1)
     }
 
     /// The name of a type, if it can only mean one.
@@ -446,29 +459,61 @@ fn in_attribute(attrs: &[Attribute]) -> bool {
 type Parameters = HashMap<String, bool>;
 
 /// Traits of the standard libraries and of vstd through which a function can change nothing.
-const HARMLESS: [&str; 13] =
-    ["Copy", "Clone", "Sized", "Send", "Sync", "PartialEq", "Eq", "PartialOrd", "Ord", "Debug", "Structural", "View", "DeepView"];
+const HARMLESS: [(&str, &str); 13] = [
+    ("Copy", "core::marker::Copy"),
+    ("Clone", "core::clone::Clone"),
+    ("Sized", "core::marker::Sized"),
+    ("Send", "core::marker::Send"),
+    ("Sync", "core::marker::Sync"),
+    ("PartialEq", "core::cmp::PartialEq"),
+    ("Eq", "core::cmp::Eq"),
+    ("PartialOrd", "core::cmp::PartialOrd"),
+    ("Ord", "core::cmp::Ord"),
+    ("Debug", "core::fmt::Debug"),
+    ("Structural", "vstd::prelude::Structural"),
+    ("View", "vstd::prelude::View"),
+    ("DeepView", "vstd::prelude::DeepView"),
+];
 
-/// The parameters of a function or implementation. Anything can stand for them, also a `&mut` or
-/// a pointer, so a bound with any other trait may let the function change what is behind it.
-fn from_outside(g: &verus_syn::Generics, names: &Names) -> Parameters {
-    let harmless = |b: &Punctuated<verus_syn::TypeParamBound, Token![+]>| {
-        b.iter().all(|b| match b {
-            verus_syn::TypeParamBound::Trait(t) => t.path.get_ident().is_some_and(|n| names.harmless(&n.to_string())),
-            verus_syn::TypeParamBound::Lifetime(_) => true,
-            _ => false,
-        })
-    };
-    let mut out: Parameters = parameters(g).map(|n| (n, true)).collect();
-    for t in g.type_params() {
-        let name = t.ident.to_string();
-        let bounds = g.where_clause.iter().flat_map(|w| &w.predicates).all(|p| match p {
-            verus_syn::WherePredicate::Type(p) => harmless(&p.bounds) || !words(&p.to_token_stream().to_string()).contains(&name),
-            _ => true,
-        });
-        out.insert(name, harmless(&t.bounds) && bounds);
+/// The parameters of a function and its implementation. Anything can stand for them, also a
+/// `&mut` or a pointer, so one bound with another trait, wherever it stands, may let the function
+/// change what is behind any of them. The checks confirm the names of the traits.
+fn from_outside(all: &[&verus_syn::Generics], names: &Names, here: &[String]) -> (Parameters, Vec<Check>) {
+    let mut bounds = vec![];
+    for g in all {
+        g.type_params().for_each(|t| bounds.extend(&t.bounds));
+        for p in g.where_clause.iter().flat_map(|w| &w.predicates) {
+            if let verus_syn::WherePredicate::Type(p) = p {
+                bounds.extend(&p.bounds);
+            }
+        }
     }
-    out
+    let mut checks = vec![];
+    let harmless = bounds.iter().all(|b| match b {
+        verus_syn::TypeParamBound::Trait(t) => {
+            let known = t.path.get_ident().and_then(|n| names.harmless(&n.to_string()));
+            checks.extend(known.map(|target| name_check(here, &t.path, target)));
+            known.is_some()
+        }
+        verus_syn::TypeParamBound::Lifetime(_) => true,
+        _ => false,
+    });
+    let mut out = Parameters::new();
+    for g in all {
+        out.extend(parameters(g).map(|n| (n, harmless)));
+        out.extend(g.const_params().map(|c| (c.ident.to_string(), true)));
+    }
+    (out, checks)
+}
+
+/// The types that stand for parameters nobody names.
+fn defaults(g: &verus_syn::Generics) -> impl Iterator<Item = Type> + '_ {
+    g.type_params().filter_map(|t| t.default.clone())
+}
+
+/// For each parameter that is not a lifetime: is it a constant?
+fn const_at(g: &verus_syn::Generics) -> Vec<bool> {
+    g.params.iter().filter(|p| !matches!(p, GenericParam::Lifetime(_))).map(|p| matches!(p, GenericParam::Const(_))).collect()
 }
 
 /// The parameters of a type: what stands for them is looked at where the type is used.
@@ -505,12 +550,18 @@ fn last_ident(ty: &Type) -> Option<String> {
 }
 
 fn type_args(ty: &Type) -> Vec<Type> {
+    given_args(ty).into_iter().flatten().collect()
+}
+
+/// The arguments of a type without lifetimes; `None` for one that cannot be a type.
+fn given_args(ty: &Type) -> Vec<Option<Type>> {
     let Type::Path(p) = ty else { return vec![] };
     let Some(seg) = p.path.segments.last() else { return vec![] };
     let verus_syn::PathArguments::AngleBracketed(a) = &seg.arguments else { return vec![] };
     a.args
         .iter()
-        .filter_map(|x| match x {
+        .filter(|x| !matches!(x, verus_syn::GenericArgument::Lifetime(_)))
+        .map(|x| match x {
             verus_syn::GenericArgument::Type(t) => Some(t.clone()),
             _ => None,
         })
@@ -524,6 +575,9 @@ fn below(code: &str) -> Result<String, String> {
 
 /// Replaces names in a clause: `old(x)` by `pre[x]`, a bare `x` by `now[x]`.
 /// Field names, path segments and struct-literal labels keep their name.
+/// A new name that starts with `&` stands for a `&mut` argument: `x@`, `x.f()`, `x[i]` and `x->f`
+/// become `(*x)@` and so on. All of them call a method, and a `&T` in place of
+/// the `&mut T` can reach another one.
 fn rename(clause: &str, pre: &HashMap<String, String>, now: &HashMap<String, String>) -> Result<String, String> {
     let ts: TokenStream = clause.parse().map_err(|e| format!("clause not readable: {e}"))?;
     let mut out = String::new();
@@ -535,6 +589,12 @@ fn rename_stream(ts: TokenStream, pre: &HashMap<String, String>, now: &HashMap<S
     let toks: Vec<TokenTree> = ts.into_iter().collect();
     let punct = |i: Option<usize>, c: char| {
         i.and_then(|i| toks.get(i)).is_some_and(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == c))
+    };
+    let index = |i: usize| matches!(toks.get(i), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket);
+    let place = |n: &str, next: usize| match n.strip_prefix('&') {
+        Some(n) if punct(Some(next), '@') || punct(Some(next), '.') || punct(Some(next), '-') || index(next) => format!("(*{n})"),
+        Some(n) => n.to_string(),
+        None => n.to_string(),
     };
     let mut binder = false; // between the bars of `forall|i: int, j: int|`
     let mut awaiting = false; // after `forall`, before its first bar
@@ -549,7 +609,8 @@ fn rename_stream(ts: TokenStream, pre: &HashMap<String, String>, now: &HashMap<S
                 if name == "old" {
                     if let Some(TokenTree::Group(g)) = toks.get(i + 1) {
                         if let Some(p) = pre.get(&g.stream().to_string()) {
-                            out.push_str(&format!("({p}) "));
+                            out.push_str(&place(p, i + 2));
+                            out.push(' ');
                             i += 2;
                             continue;
                         }
@@ -580,8 +641,8 @@ fn rename_stream(ts: TokenStream, pre: &HashMap<String, String>, now: &HashMap<S
                     && (i + 1 == toks.len() || punct(Some(i + 1), ','));
                 match now.get(&name) {
                     _ if one_up.is_some() => out.push_str(one_up.unwrap()),
-                    Some(n) if short => out.push_str(&format!("{name}: {n}")),
-                    Some(n) if !field && !path && !label => out.push_str(n),
+                    Some(n) if short => out.push_str(&format!("{name}: {}", place(n, i + 1))),
+                    Some(n) if !field && !path && !label => out.push_str(&place(n, i + 1)),
                     _ => out.push_str(&name),
                 }
                 out.push(' ');
@@ -779,20 +840,20 @@ impl Crate {
                         Fields::Unit => vec![],
                     };
                     let hidden = has_attr(&s.attrs, "external_body");
-                    let inside = fields.iter().map(|f: &(String, Type, bool)| f.1.clone()).collect();
+                    let inside = fields.iter().map(|f: &(String, Type, bool)| f.1.clone()).chain(defaults(&s.generics)).collect();
                     let (_, args, bounds) = s.generics.split_for_impl();
                     let all: Vec<String> = fields.iter().map(|f: &(String, Type, bool)| format!("{}: _", f.0)).collect();
                     let complete = below(&format!(
                         "proof fn gap_fields {} (x: {} {}) {} {{ let {} {{ {} }} = x; }}",
                         s.generics.to_token_stream(), s.ident, args.to_token_stream(), bounds.to_token_stream(), s.ident, all.join(", ")
                     )).and_then(|c| below(&c)).unwrap_or_default();
-                    self.types.insert(s.ident.to_string(), StructInfo { fields: (!hidden).then_some(fields), module: module.to_vec(), parameters: looked_at(&s.generics), inside, complete });
+                    self.types.insert(s.ident.to_string(), StructInfo { fields: (!hidden).then_some(fields), module: module.to_vec(), parameters: looked_at(&s.generics), const_at: const_at(&s.generics), inside, complete });
                 }
                 Item::Enum(e) if !compiled_out(&e.attrs) => {
-                    self.types.insert(e.ident.to_string(), StructInfo { fields: None, module: module.to_vec(), parameters: looked_at(&e.generics), inside: e.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.ty.clone())).collect(), complete: String::new() });
+                    self.types.insert(e.ident.to_string(), StructInfo { fields: None, module: module.to_vec(), parameters: looked_at(&e.generics), const_at: const_at(&e.generics), inside: e.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.ty.clone())).chain(defaults(&e.generics)).collect(), complete: String::new() });
                 }
                 Item::Type(t) if !compiled_out(&t.attrs) => {
-                    self.aliases.insert(t.ident.to_string(), ((*t.ty).clone(), module.to_vec(), looked_at(&t.generics)));
+                    self.aliases.insert(t.ident.to_string(), Alias { to: (*t.ty).clone(), module: module.to_vec(), parameters: looked_at(&t.generics), const_at: const_at(&t.generics), defaults: defaults(&t.generics).collect() });
                 }
                 _ => {}
             }
@@ -900,14 +961,15 @@ impl Crate {
         let here = &self.modules[f.module].path;
         let mut params = vec![];
         let mut inputs = String::new();
-        let mut copied = false;
+        let mut references = HashSet::new();
         let mut pre = HashMap::new();
         let mut now = [HashMap::new(), HashMap::new()];
         let mut parts = vec![];
         let mut checks = vec![];
         let self_ty = owner.as_ref().map(|o| o.0.clone());
-        let mut generics = from_outside(&sig.generics, &self.names);
-        generics.extend(owner.iter().flat_map(|o| from_outside(o.2, &self.names)));
+        let all: Vec<_> = std::iter::once(&sig.generics).chain(owner.iter().map(|o| o.2)).collect();
+        let (generics, mut bounds) = from_outside(&all, &self.names, here);
+        checks.append(&mut bounds);
 
         for arg in &sig.inputs {
             let name = arg_name(arg).ok_or("a parameter is a pattern")?;
@@ -945,13 +1007,13 @@ impl Crate {
             checks.append(&mut walk.checks);
             let base = format!("gap_in_{name}");
             inputs.push_str(&format!("{base}, "));
-            copied |= by_mut;
             if by_mut {
                 params.push(format!("{base}_pre: &{shown}"));
-                pre.insert(name.clone(), format!("{base}_pre"));
+                pre.insert(name.clone(), format!("&{base}_pre"));
+                references.insert(name.clone());
                 for (k, n) in now.iter_mut().enumerate() {
                     params.push(format!("{base}_post{}: &{shown}", k + 1));
-                    n.insert(name.clone(), format!("{base}_post{}", k + 1));
+                    n.insert(name.clone(), format!("&{base}_post{}", k + 1));
                 }
                 self.parts(&inner, &self_ty, here, &format!("{name} afterwards"), &format!("(*{base}_post1)"), &format!("(*{base}_post2)"), &mut parts);
             } else {
@@ -1000,7 +1062,7 @@ impl Crate {
         if tr.is_some() && !owner_name.as_ref().is_some_and(|n| self.types.contains_key(n)) {
             return Err("trait implementation for a type of another crate".into());
         }
-        if copied {
+        if !references.is_empty() {
             if tr.is_some() {
                 return Err("a trait function with a &mut argument".into());
             }
@@ -1009,7 +1071,7 @@ impl Crate {
             let mut before = now[0].clone();
             before.extend(pre.clone());
             let copy = |c: &verus_syn::Specification, now: &HashMap<String, String>| {
-                c.exprs.iter().try_for_each(|e| plain::clause(e, &names)).map_err(|e| format!("the contract contains {e}"))?;
+                c.exprs.iter().try_for_each(|e| plain::clause(e, &plain::Names { renamed: &names, references: &references })).map_err(|e| format!("the contract contains {e}"))?;
                 rename(&as_written(src, &c.exprs)?, &pre, now)
             };
             if let Some(r) = &sig.spec.requires {
@@ -1076,7 +1138,6 @@ impl Crate {
             // Also behind a `&`: the memory it points to can change.
             Type::Ptr(_) => w.has_pointer = true,
             Type::Path(p) => {
-                type_args(ty).iter().for_each(|a| next(a, w));
                 let single = p.qself.is_none() && p.path.segments.len() == 1;
                 if let (true, Some(harmless)) = (single, generics.get(&last_name(&p.path))) {
                     if !harmless {
@@ -1084,8 +1145,13 @@ impl Crate {
                     }
                     return;
                 }
-                let name = self.names.of(ty);
-                let n = name.clone().unwrap_or_default();
+                let n = self.names.of(ty).unwrap_or_default();
+                let const_at = self.types.get(&n).map(|t| &t.const_at).or(self.aliases.get(&n).map(|a| &a.const_at));
+                for (i, a) in given_args(ty).iter().enumerate() {
+                    if let (Some(a), false) = (a, const_at.is_some_and(|c| c.get(i) == Some(&true))) {
+                        next(a, w);
+                    }
+                }
                 if n == "Self" {
                     if let (Some(t), true) = (self_ty, w.seen.insert((n, w.shared))) {
                         self.walk_type(t, here, &None, generics, w);
@@ -1094,10 +1160,10 @@ impl Crate {
                     if single && !std.is_empty() {
                         w.checks.push(name_check(here, &p.path, std));
                     }
-                } else if let Some((to, module, own)) = self.aliases.get(&n) {
-                    w.checks.push(name_check(here, &p.path, &crate_path(module, &n)));
+                } else if let Some(a) = self.aliases.get(&n) {
+                    w.checks.push(name_check(here, &p.path, &crate_path(&a.module, &n)));
                     if w.seen.insert((n, w.shared)) {
-                        self.walk_type(to, module, &None, own, w);
+                        std::iter::once(&a.to).chain(&a.defaults).for_each(|t| self.walk_type(t, &a.module, &None, &a.parameters, w));
                     }
                 } else if let Some(info) = self.types.get(&n) {
                     w.checks.push(name_check(here, &p.path, &crate_path(&info.module, &n)));
@@ -1111,7 +1177,9 @@ impl Crate {
                         }
                         info.inside.iter().for_each(|t| self.walk_type(t, &info.module, &None, &info.parameters, w));
                     }
-                } else if !(single && (PLAIN.contains(&n.as_str()) || self.names.consts.contains(&n))) {
+                } else if single && PLAIN.contains(&n.as_str()) {
+                    w.checks.push(name_check(here, &p.path, &plain_path(&n)));
+                } else {
                     w.unknown = Some(ty.to_token_stream().to_string());
                 }
             }
@@ -1159,7 +1227,7 @@ impl Crate {
                 Type::Group(g) => (*g.elem).clone(),
                 _ => match self.names.of(&t) {
                     Some(n) if n == "Self" && self_ty.is_some() => self_ty.clone().unwrap(),
-                    Some(n) if self.aliases.contains_key(&n) => self.aliases[&n].0.clone(),
+                    Some(n) if self.aliases.contains_key(&n) => self.aliases[&n].to.clone(),
                     _ => return t,
                 },
             };
