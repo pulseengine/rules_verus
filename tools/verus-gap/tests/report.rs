@@ -42,8 +42,12 @@ fn every_function_is_found_and_every_question_has_a_line() {
 #[test]
 #[ignore = "needs the Verus binary in VERUS_GAP_VERUS"]
 fn the_report_matches_the_written_verdicts() {
-    for file in ["contracts.rs", "names/lib.rs", "meaning/lib.rs"] {
-        compare(file);
+    compare("contracts.rs");
+    let mut folders: Vec<_> = std::fs::read_dir(fixtures()).unwrap().map(|e| e.unwrap()).filter(|e| e.path().is_dir()).collect();
+    folders.sort_by_key(|e| e.path());
+    assert!(folders.len() >= 4);
+    for f in folders {
+        compare(&format!("{}/lib.rs", f.file_name().to_str().unwrap()));
     }
 }
 
@@ -63,6 +67,7 @@ fn compare(file: &str) {
     assert!(String::from_utf8_lossy(&out.stdout).contains("never proof that a contract is right"));
     let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
     let rows = v["functions"].as_array().unwrap();
+    assert!(!expected(file).is_empty(), "{file} has no written verdict");
     for (line, want) in expected(file) {
         let row = rows.iter().find(|r| r["line"] == line).unwrap_or_else(|| panic!("line {line} is missing"));
         let parts: Vec<&str> = row["open_parts"].as_array().unwrap().iter().map(|p| p.as_str().unwrap()).collect();
@@ -151,7 +156,7 @@ fn a_name_that_may_mean_two_types_is_compared_whole() {
     assert!(made.contains(whole), "{made}");
     let vec = "pub fn f() -> (r: Vec<u32>) ensures r@.len() == 1 { loop { } }";
     let std_vec = generated("vec", &[("lib.rs", &format!("use std::vec::Vec; verus! {{ {vec} }}"))]).unwrap();
-    assert!(std_vec.contains("(gap_r1@ =~= gap_r2@)"), "{std_vec}");
+    assert!(std_vec.contains("(gap_vstd::view::View::view(&gap_r1) =~= gap_vstd::view::View::view(&gap_r2))"), "{std_vec}");
     let other_vec = generated("other-vec", &[("lib.rs", &format!("use heapless::Vec; verus! {{ {vec} }}"))]).unwrap();
     assert!(other_vec.contains(whole), "{other_vec}");
 }
@@ -188,12 +193,12 @@ fn an_existing_out_folder_is_refused() {
 
 /// Verus rejected an equality, but no compared part is on the line it names.
 #[test]
-fn a_rejected_question_without_a_part_is_never_exact() {
+fn a_rejected_question_without_a_part_stays_open() {
     use verus_gap::{Answers, Verdict};
     let label = |k: usize| format!("part {k}");
     let mut a = Answers::default();
     a.possible.insert(7);
-    assert_eq!(a.verdict(7, label), Verdict::Exact);
+    assert_eq!(a.verdict(7, label), Verdict::NoSecond);
     a.not_same.insert(7);
     assert_eq!(a.verdict(7, label), Verdict::Open(vec!["unknown part".into()]));
     a.open.entry(7).or_default().insert(2);
@@ -273,16 +278,16 @@ fn with_verus(name: &str, attribute: &str, script: &str) -> (Option<i32>, String
     (o.status.code(), format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
 }
 
-/// "exact" needs a real yes from Verus to the question that was asked.
+/// "No second outcome found" needs a real yes from Verus to the question that was asked.
 #[cfg(unix)]
 #[test]
-fn only_a_yes_is_exact() {
+fn only_a_yes_counts() {
     let no = "err 'postcondition not satisfied' $p";
     let yes = format!("{no}; echo 'verification results:: 1 verified, 1 errors'; exit 1");
     let (code, out) = with_verus("yes", "", &yes);
-    assert!(code == Some(0) && out.contains("1 functions: 1 exact\n"), "{out}");
+    assert!(code == Some(0) && out.contains("1 functions: 1 no second outcome found\n"), "{out}");
     let (_, out) = with_verus("trusted", "#[verifier::external_body]", &yes);
-    assert!(out.contains("1 exact (1 of them: body not checked)"), "{out}");
+    assert!(out.contains("1 no second outcome found (1 of them: body not checked)"), "{out}");
     for (name, script, want, say) in [
         ("rejected", format!("{no}; err 'postcondition not satisfied' $q; echo 'verification results:: 0 verified, 2 errors'; exit 1"), 0, "1 open"),
         ("rejected-nowhere", format!("{no}; err 'postcondition not satisfied' 1; echo 'verification results:: 0 verified, 2 errors'; exit 1"), 2, "1 of them placed"),
@@ -294,7 +299,7 @@ fn only_a_yes_is_exact() {
         ("refused", "[ -n \"$q\" ] && { err 'cannot find value' $q; exit 1; }; exit 0".to_string(), 0, "1 not asked"),
     ] {
         let (code, out) = with_verus(name, "", &script);
-        assert!(code == Some(want) && out.contains(say) && !out.contains("1 exact"), "{name}: {code:?} {out}");
+        assert!(code == Some(want) && out.contains(say) && !out.contains("1 no second outcome found"), "{name}: {code:?} {out}");
     }
 }
 
@@ -310,7 +315,7 @@ fn a_clause_with_an_unknown_form_is_not_copied() {
         assert!(!ask("x: &mut u64, p: u64, o: Option<u64>", bad).contains("gap_same"), "{bad}");
     }
     for (good, copy) in [
-        ("*x == *old(x) + r, r < LIMIT", "* gap_in_x_post1 == * (gap_in_x_pre) + gap_r1 , gap_r1 < LIMIT"),
+        ("*x == *old(x) + r, r < LIMIT", "* gap_in_x_post1 == * gap_in_x_pre + gap_r1 , gap_r1 < LIMIT"),
         ("r > 1 ==> p > 1 ==> *x < 100", "gap_r1 > 1 == > (gap_in_p > 1 == > * gap_in_x_post1 < 100 )"),
         ("*x == 1, !(r > 1 ==> p > 1 ==> p < 100) ==> p > 7 ==> p > 8", "== > (gap_in_p > 7 == > gap_in_p > 8 )"),
         ("*x == 1, forall|k: int| #[trigger] p.at(k) == r", "# [trigger ] gap_in_p . at (k ) == gap_r1"),
@@ -348,7 +353,7 @@ fn an_input_the_tool_cannot_see_into_is_not_asked() {
     ] {
         assert!(!generated("slot", &[("lib.rs", &lib)]).unwrap().contains("gap_same"), "{lib}");
     }
-    for ok in ["pub fn f<T>(x: T, y: &Unknown, z: Option<Vec<T>>, a: [u8; 3], b: (int, bool)) -> (r: u64) ensures r == 1 { 1 }",
+    for ok in ["pub fn f<T>(x: T, y: &u8, z: Option<Vec<T>>, a: [u8; 3], b: (int, bool)) -> (r: u64) ensures r == 1 { 1 }",
         "pub enum E<K> { A(K), B { n: Vec<E<K>> } } pub fn f(x: E<u32>) -> (r: u64) ensures r == 1 { 1 }"] {
         assert!(generated("seen", &[("lib.rs", &format!("verus! {{ {ok} }}"))]).unwrap().contains("gap_same"), "{ok}");
     }
@@ -380,4 +385,111 @@ fn what_is_left_out_is_listed() {
     std::fs::remove_dir_all(&root).unwrap();
     assert_eq!(c.left_out.iter().map(|l| l.line).collect::<Vec<_>>(), [1, 2, 4, 5, 6, 9, 10, 11, 13, 15]);
     assert_eq!(c.functions.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["S::bus", "S::at", "kept"]);
+}
+
+/// Whether this function exists depends on the machine; another one of that name may answer.
+#[test]
+fn a_function_that_may_not_exist_is_not_asked() {
+    let f = "pub fn f() -> (r: usize) ensures r > 0 { 1 }";
+    for lib in [
+        format!("pub mod g {{ verus! {{ pub fn f() -> (r: usize) {{ 1 }} }} }} pub use g::*; verus! {{ #[cfg(target_arch = \"x86_64\")] {f} }}"),
+        format!("verus! {{ pub struct S {{ }} #[cfg(unix)] impl S {{ {f} }} }}"),
+        format!("verus! {{ #[cfg(verus_strict)] {f} }}"),
+        format!("verus! {{ #[cfg_attr(unix, cfg(windows))] {f} }}"),
+        format!("#[cfg(unix)] mod m {{ verus! {{ {f} }} }}"),
+        format!("#[cfg(unix)] mod m {{ mod n {{ verus! {{ {f} }} }} }}"),
+        format!("#[cfg(unix)] verus! {{ {f} }}"),
+    ] {
+        let g = generated("machine", &[("lib.rs", &lib)]).unwrap();
+        assert_eq!(g.matches("gap_same").count(), usize::from(lib.contains("mod g ")), "{lib}: {g}");
+    }
+    for lib in [format!("verus! {{ #[cfg(verus_keep_ghost)] {f} }}"), format!("verus! {{ #[cfg(not(any(test, kani, feature = \"x\")))] {f} }}")] {
+        assert!(generated("sure", &[("lib.rs", &lib)]).unwrap().contains("super::f"), "{lib}");
+    }
+}
+
+/// `a@` would take a `view` of the crate itself, which may say less than vstd's.
+#[test]
+fn the_view_is_the_one_of_vstd() {
+    let g = generated("own-view", &[("lib.rs", "verus! { pub struct P { pub a: [u8; 2], pub s: String } pub fn f(v: &mut Vec<[u8; 2]>) -> (r: P) { loop { } } }")]).unwrap();
+    let q = &g[g.find("mod verus_gap").unwrap()..];
+    assert!(!q.contains('@') && q.contains("gap_vstd::view::View::view(&gap_r1.a)"), "{q}");
+}
+
+/// Memory behind a pointer type can change through any reference.
+#[test]
+fn a_type_the_tool_cannot_see_into_is_not_asked_behind_a_reference_either() {
+    let regs = "#[verifier::external_body] pub struct Regs { base: NonNull<u32> }";
+    for lib in [
+        format!("{regs} impl Regs {{ pub fn f(&self) -> (r: bool) ensures r {{ true }} }}"),
+        format!("{regs} impl Regs {{ pub fn f(&mut self) -> (r: bool) ensures r {{ true }} }}"),
+        "pub fn f(x: &Unknown) -> (r: bool) ensures r { true }".into(),
+        "pub fn f<W: Sink>(w: W) -> (r: bool) ensures r { true }".into(),
+        "pub fn f<W: Copy + Sink>(w: &W) -> (r: bool) ensures r { true }".into(),
+        "pub fn f<W>(w: &mut W) -> (r: bool) where W: Sink ensures r { true }".into(),
+        "pub fn f<W>(w: W) -> (r: bool) where Option<W>: Sink ensures r { true }".into(),
+        "pub fn f<F: FnOnce(u8)>(w: F) -> (r: bool) ensures r { true }".into(),
+        "pub trait Clone { } pub fn f<W: Clone>(w: W) -> (r: bool) ensures r { true }".into(),
+        "pub struct E<W> { w: W } impl<W: Sink> E<W> { pub fn f(self) -> (r: bool) ensures r { true } }".into(),
+        "pub fn f<W: Sink>(w: Option<W>) -> (r: bool) ensures r { true }".into(),
+        "pub struct Uart; impl Uart { pub fn put(&mut self, c: u8) { } }".into(),
+    ] {
+        assert!(!generated("behind", &[("lib.rs", &format!("verus! {{ {lib} }}"))]).unwrap().contains("gap_same"), "{lib}");
+    }
+    for lib in ["pub fn f<W>(w: W) -> (r: bool) ensures r { true }", "pub fn f<W: Copy>(w: W) -> (r: bool) ensures r { true }", "pub fn f<W>(w: Vec<W>) -> (r: bool) where W: Clone + Copy ensures r { true }", "pub fn f<W>(w: &W) -> (r: bool) ensures r { true }"] {
+        assert!(generated("copy", &[("lib.rs", &format!("verus! {{ {lib} }}"))]).unwrap().contains("gap_same"), "{lib}");
+    }
+}
+
+/// A bound may stand on the method, on the implementation, or on another parameter.
+#[test]
+fn a_bound_counts_wherever_it_stands() {
+    let bus = "pub trait Bus { fn write(&self, v: u32); } pub struct D<B> { pub bus: B }";
+    for f in [
+        "impl<B> D<B> { pub fn f(&self) -> (r: bool) where B: Bus ensures r { true } }",
+        "impl<B> D<B> { pub fn f(&self) -> (r: bool) where Self: Stop ensures r { true } }",
+        "impl<B> D<B> { pub fn f<H: Handler<B>>(&self) -> (r: bool) ensures r { true } }",
+        "impl<B> D<B> where D<B>: Stop { pub fn f(&self) -> (r: bool) ensures r { true } }",
+    ] {
+        assert!(!generated("bound", &[("lib.rs", &format!("verus! {{ {bus} {f} }}"))]).unwrap().contains("gap_same"), "{f}");
+    }
+}
+
+/// `x@` on `&T` can reach another method than on `&mut T`, so the copy names the value itself.
+#[test]
+fn a_copied_clause_calls_the_same_method() {
+    let q = |clause: &str| generated("method", &[("lib.rs", &format!("verus! {{ pub fn f(x: &mut Vec<u8>) ensures {clause} {{ }} }}"))]).unwrap();
+    let g = q("x@ == old(x)@, x.len() == old(x).len(), *x == *old(x), same(x), x.a == 1, x == old(x), x[0] == old(x)[0], x->a == 1");
+    for want in ["(*gap_in_x_post1)@==(*gap_in_x_pre)@", "(*gap_in_x_post1).len()==(*gap_in_x_pre).len()", "*gap_in_x_post1==*gap_in_x_pre", "same(gap_in_x_post1)", "(*gap_in_x_post1)[0]==(*gap_in_x_pre)[0]", "(*gap_in_x_post1)->a"] {
+        assert!(g.replace(' ', "").contains(want), "{want}: {g}");
+    }
+    for bad in ["(x)@ == old(x)@", "({ let y = x; y@ }) == old(x)@", "(match x { y => y@ }) == old(x)@", "(if true { x } else { x })@ == x@", "f(&x)", "(old(x))@ == x@", "x matches y ==> y@ == x@", "x + 1 == 2", "x < old(x)", "x =~= old(x)", "-x == 1"] {
+        assert!(!q(bad).contains("gap_same"), "{bad}");
+    }
+}
+
+/// `Uart` alone means `Uart<Regs>`.
+#[test]
+fn defaults_of_type_parameters_are_looked_at() {
+    let regs = "#[verifier::external_body] pub struct Regs { base: NonNull<u32> }";
+    for t in ["pub struct U<R = Regs> { r: R }", "pub enum U<R = Regs> { A(R) }", "pub struct V<R> { r: R } pub type U<R = Regs> = V<R>;"] {
+        let g = generated("default", &[("lib.rs", &format!("verus! {{ {regs} {t} pub fn f(x: &U) -> (r: bool) ensures r {{ true }} }}"))]).unwrap();
+        assert!(!g.contains("gap_same"), "{t}");
+    }
+}
+
+/// A constant is known only where a type takes a constant.
+#[test]
+fn a_constant_does_not_stand_in_for_a_type() {
+    let q = |lib: &str| generated("constant", &[("lib.rs", &format!("make!(UART); pub mod m {{ verus! {{ pub const UART: usize = 5; }} }} verus! {{ pub struct B<T, const N: usize> {{ pub a: [T; N] }} {lib} }}"))]).unwrap();
+    assert!(!q("pub fn f(x: &UART) -> (r: bool) ensures r { true }").contains("gap_same"));
+    assert!(!q("pub fn f(x: &B<UART, 3>) -> (r: bool) ensures r { true }").contains("gap_same"));
+    assert!(q("pub fn f(x: &B<u8, UART>) -> (r: bool) ensures r { true }").contains("gap_same"));
+}
+
+/// The compiler confirms the traits in bounds and the plain types as well.
+#[test]
+fn well_known_names_are_confirmed() {
+    let g = generated("known", &[("lib.rs", "channel!(Debug); verus! { pub fn f<D: Debug>(d: &D, b: u8) -> (r: bool) ensures r { true } }")]).unwrap();
+    assert!(g.contains("use core::fmt::Debug") && g.contains("use core::primitive::u8"), "{g}");
 }

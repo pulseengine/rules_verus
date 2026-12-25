@@ -9,7 +9,7 @@
 //! understands it (`call_ensures`). Verus has no such form for `&mut` arguments, so there the
 //! clauses are copied, but only if every part of them is on the list in `plain.rs`.
 //!
-//! It cannot see a contract that is exact but wrong, or a function that returns
+//! It cannot see a contract that allows one outcome, but the wrong one, or a function that returns
 //! nothing and changes nothing through its arguments.
 
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
@@ -34,8 +34,8 @@ const EXCEPTION: &str = "verus-gap: open because";
 pub enum Verdict {
     /// Verus has not answered yet, or gave no answer.
     Unasked,
-    /// The contract allows exactly one outcome.
-    Exact,
+    /// Verus showed that any two outcomes the question compares are equal.
+    NoSecond,
     /// The named parts are not fixed by the contract.
     Open(Vec<String>),
     /// No input and output satisfy the contract together.
@@ -72,7 +72,7 @@ impl Answers {
         } else if !self.possible.contains(&i) {
             Verdict::Contradictory
         } else {
-            Verdict::Exact
+            Verdict::NoSecond
         }
     }
 }
@@ -116,17 +116,30 @@ struct Module {
     /// Module path inside the crate, for example `engine::inner`.
     path: Vec<String>,
     insert_at: usize,
+    /// The module, or one around it, depends on a `cfg` the tool cannot decide.
+    unsure: bool,
 }
 
 #[derive(Debug, Clone)]
 struct StructInfo {
     fields: Option<Vec<(String, Type, bool)>>,
     module: Vec<String>,
-    parameters: HashSet<String>,
-    /// Types of all fields, also of the variants of an enum and of a type Verus takes on trust.
+    parameters: Parameters,
+    const_at: Vec<bool>,
+    /// Types of all fields and defaults of parameters, also of the variants of an enum and of a type Verus takes on trust.
     inside: Vec<Type>,
     /// A proof function that compiles only if `fields` are all fields.
     complete: String,
+}
+
+/// `type` names: what they stand for.
+#[derive(Debug, Clone)]
+struct Alias {
+    to: Type,
+    module: Vec<String>,
+    parameters: Parameters,
+    const_at: Vec<bool>,
+    defaults: Vec<Type>,
 }
 
 /// Something the tool read from the source text and the compiler has to confirm.
@@ -151,6 +164,15 @@ struct Walk {
     unknown: Option<String>,
 }
 
+/// Path, file and `verus!` items of a module, and where its questions go.
+struct Parsed {
+    path: Vec<String>,
+    file: PathBuf,
+    items: Vec<Item>,
+    insert_at: usize,
+    unsure: bool,
+}
+
 /// A place with a contract, or perhaps one, that gets no verdict.
 #[derive(Debug, Clone)]
 pub struct LeftOut {
@@ -167,11 +189,11 @@ pub struct Crate {
     modules: Vec<Module>,
     sources: BTreeMap<PathBuf, String>,
     types: HashMap<String, StructInfo>,
-    aliases: HashMap<String, (Type, Vec<String>, HashSet<String>)>,
+    aliases: HashMap<String, Alias>,
     /// Trait functions with an ensures clause.
     trait_ensures: HashSet<(String, String)>,
     checks: Vec<Check>,
-    parsed: Vec<(Vec<String>, PathBuf, Vec<Item>, usize)>,
+    parsed: Vec<Parsed>,
     names: Names,
 }
 
@@ -186,7 +208,6 @@ struct Names {
     /// Names of imports under another name, and of generic parameters.
     other: HashSet<String>,
     modules: HashSet<String>,
-    consts: HashSet<String>,
 }
 
 /// Types of the standard libraries and of vstd that the tool knows, and where they live.
@@ -210,15 +231,17 @@ const PLAIN: [&str; 18] = [
     "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "int", "isize", "nat", "u8", "u16", "u32", "u64", "u128", "usize",
 ];
 
+fn plain_path(name: &str) -> String {
+    let home = if matches!(name, "int" | "nat") { "vstd::prelude" } else { "core::primitive" };
+    format!("{home}::{name}")
+}
+
 fn is_std(name: &str) -> bool {
     STD_TYPES.iter().any(|s| s.0 == name)
 }
 
 impl Names {
     fn note(&mut self, item: &Item) {
-        if let Item::Const(c) = item {
-            self.consts.insert(c.ident.to_string());
-        }
         let (attrs, name, generics) = match item {
             Item::Struct(x) => (&x.attrs, Some(&x.ident), Some(&x.generics)),
             Item::Enum(x) => (&x.attrs, Some(&x.ident), Some(&x.generics)),
@@ -275,6 +298,14 @@ impl Names {
             || self.imported.iter().any(|(first, n)| {
                 n == name && !self.local(first) && !(std && matches!(first.as_str(), "std" | "core" | "alloc" | "vstd"))
             })
+    }
+
+    /// Where a trait of `HARMLESS` lives, if the name can mean no other.
+    fn harmless(&self, name: &str) -> Option<&'static str> {
+        let known = !self.declared.contains_key(name)
+            && !self.other.contains(name)
+            && self.imported.iter().all(|(first, n)| n != name || (matches!(first.as_str(), "std" | "core" | "alloc" | "vstd") && !self.modules.contains(first)));
+        HARMLESS.iter().find(|h| known && h.0 == name).map(|h| h.1)
     }
 
     /// The name of a type, if it can only mean one.
@@ -376,7 +407,7 @@ fn has_attr(attrs: &[Attribute], word: &str) -> bool {
 fn holds(cfg: &Meta) -> Option<bool> {
     match cfg {
         Meta::Path(p) if p.is_ident("test") || p.is_ident("kani") => Some(false),
-        Meta::Path(p) if last_name(p).starts_with("verus") => Some(true),
+        Meta::Path(p) if p.is_ident("verus_keep_ghost") => Some(true),
         Meta::NameValue(v) if v.path.is_ident("feature") => Some(false),
         Meta::List(l) => {
             let parts = l.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated).ok()?;
@@ -397,6 +428,21 @@ fn compiled_out(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|a| a.path().is_ident("cfg") && a.parse_args::<Meta>().is_ok_and(|m| holds(&m) == Some(false)))
 }
 
+/// Whether the item exists depends on the machine or on something this tool does not know.
+fn may_be_missing(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        if a.path().is_ident("cfg") {
+            return !a.parse_args::<Meta>().is_ok_and(|m| holds(&m).is_some());
+        }
+        a.path().is_ident("cfg_attr") && a.meta.to_token_stream().into_iter().any(|t| matches!(t, TokenTree::Group(g) if words(&g.stream().to_string()).contains("cfg")))
+    })
+}
+
+/// Every name in a piece of code.
+fn words(code: &str) -> HashSet<String> {
+    code.split(|c: char| !c.is_alphanumeric() && c != '_').map(String::from).collect()
+}
+
 fn external(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|a| {
         let s = a.to_token_stream().to_string().replace(' ', "");
@@ -407,6 +453,72 @@ fn external(attrs: &[Attribute]) -> bool {
 /// `#[verus_spec(...)]` and the like.
 fn in_attribute(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|a| last_name(a.path()).starts_with("verus_"))
+}
+
+/// Type and const parameters, and whether their bounds let a function change nothing.
+type Parameters = HashMap<String, bool>;
+
+/// Traits of the standard libraries and of vstd through which a function can change nothing.
+const HARMLESS: [(&str, &str); 13] = [
+    ("Copy", "core::marker::Copy"),
+    ("Clone", "core::clone::Clone"),
+    ("Sized", "core::marker::Sized"),
+    ("Send", "core::marker::Send"),
+    ("Sync", "core::marker::Sync"),
+    ("PartialEq", "core::cmp::PartialEq"),
+    ("Eq", "core::cmp::Eq"),
+    ("PartialOrd", "core::cmp::PartialOrd"),
+    ("Ord", "core::cmp::Ord"),
+    ("Debug", "core::fmt::Debug"),
+    ("Structural", "vstd::prelude::Structural"),
+    ("View", "vstd::prelude::View"),
+    ("DeepView", "vstd::prelude::DeepView"),
+];
+
+/// The parameters of a function and its implementation. Anything can stand for them, also a
+/// `&mut` or a pointer, so one bound with another trait, wherever it stands, may let the function
+/// change what is behind any of them. The checks confirm the names of the traits.
+fn from_outside(all: &[&verus_syn::Generics], names: &Names, here: &[String]) -> (Parameters, Vec<Check>) {
+    let mut bounds = vec![];
+    for g in all {
+        g.type_params().for_each(|t| bounds.extend(&t.bounds));
+        for p in g.where_clause.iter().flat_map(|w| &w.predicates) {
+            if let verus_syn::WherePredicate::Type(p) = p {
+                bounds.extend(&p.bounds);
+            }
+        }
+    }
+    let mut checks = vec![];
+    let harmless = bounds.iter().all(|b| match b {
+        verus_syn::TypeParamBound::Trait(t) => {
+            let known = t.path.get_ident().and_then(|n| names.harmless(&n.to_string()));
+            checks.extend(known.map(|target| name_check(here, &t.path, target)));
+            known.is_some()
+        }
+        verus_syn::TypeParamBound::Lifetime(_) => true,
+        _ => false,
+    });
+    let mut out = Parameters::new();
+    for g in all {
+        out.extend(parameters(g).map(|n| (n, harmless)));
+        out.extend(g.const_params().map(|c| (c.ident.to_string(), true)));
+    }
+    (out, checks)
+}
+
+/// The types that stand for parameters nobody names.
+fn defaults(g: &verus_syn::Generics) -> impl Iterator<Item = Type> + '_ {
+    g.type_params().filter_map(|t| t.default.clone())
+}
+
+/// For each parameter that is not a lifetime: is it a constant?
+fn const_at(g: &verus_syn::Generics) -> Vec<bool> {
+    g.params.iter().filter(|p| !matches!(p, GenericParam::Lifetime(_))).map(|p| matches!(p, GenericParam::Const(_))).collect()
+}
+
+/// The parameters of a type: what stands for them is looked at where the type is used.
+fn looked_at(g: &verus_syn::Generics) -> Parameters {
+    parameters(g).map(|n| (n, true)).collect()
 }
 
 /// Names of the type and const parameters.
@@ -438,12 +550,18 @@ fn last_ident(ty: &Type) -> Option<String> {
 }
 
 fn type_args(ty: &Type) -> Vec<Type> {
+    given_args(ty).into_iter().flatten().collect()
+}
+
+/// The arguments of a type without lifetimes; `None` for one that cannot be a type.
+fn given_args(ty: &Type) -> Vec<Option<Type>> {
     let Type::Path(p) = ty else { return vec![] };
     let Some(seg) = p.path.segments.last() else { return vec![] };
     let verus_syn::PathArguments::AngleBracketed(a) = &seg.arguments else { return vec![] };
     a.args
         .iter()
-        .filter_map(|x| match x {
+        .filter(|x| !matches!(x, verus_syn::GenericArgument::Lifetime(_)))
+        .map(|x| match x {
             verus_syn::GenericArgument::Type(t) => Some(t.clone()),
             _ => None,
         })
@@ -457,6 +575,9 @@ fn below(code: &str) -> Result<String, String> {
 
 /// Replaces names in a clause: `old(x)` by `pre[x]`, a bare `x` by `now[x]`.
 /// Field names, path segments and struct-literal labels keep their name.
+/// A new name that starts with `&` stands for a `&mut` argument: `x@`, `x.f()`, `x[i]` and `x->f`
+/// become `(*x)@` and so on. All of them call a method, and a `&T` in place of
+/// the `&mut T` can reach another one.
 fn rename(clause: &str, pre: &HashMap<String, String>, now: &HashMap<String, String>) -> Result<String, String> {
     let ts: TokenStream = clause.parse().map_err(|e| format!("clause not readable: {e}"))?;
     let mut out = String::new();
@@ -468,6 +589,12 @@ fn rename_stream(ts: TokenStream, pre: &HashMap<String, String>, now: &HashMap<S
     let toks: Vec<TokenTree> = ts.into_iter().collect();
     let punct = |i: Option<usize>, c: char| {
         i.and_then(|i| toks.get(i)).is_some_and(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == c))
+    };
+    let index = |i: usize| matches!(toks.get(i), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Bracket);
+    let place = |n: &str, next: usize| match n.strip_prefix('&') {
+        Some(n) if punct(Some(next), '@') || punct(Some(next), '.') || punct(Some(next), '-') || index(next) => format!("(*{n})"),
+        Some(n) => n.to_string(),
+        None => n.to_string(),
     };
     let mut binder = false; // between the bars of `forall|i: int, j: int|`
     let mut awaiting = false; // after `forall`, before its first bar
@@ -482,7 +609,8 @@ fn rename_stream(ts: TokenStream, pre: &HashMap<String, String>, now: &HashMap<S
                 if name == "old" {
                     if let Some(TokenTree::Group(g)) = toks.get(i + 1) {
                         if let Some(p) = pre.get(&g.stream().to_string()) {
-                            out.push_str(&format!("({p}) "));
+                            out.push_str(&place(p, i + 2));
+                            out.push(' ');
                             i += 2;
                             continue;
                         }
@@ -513,8 +641,8 @@ fn rename_stream(ts: TokenStream, pre: &HashMap<String, String>, now: &HashMap<S
                     && (i + 1 == toks.len() || punct(Some(i + 1), ','));
                 match now.get(&name) {
                     _ if one_up.is_some() => out.push_str(one_up.unwrap()),
-                    Some(n) if short => out.push_str(&format!("{name}: {n}")),
-                    Some(n) if !field && !path && !label => out.push_str(n),
+                    Some(n) if short => out.push_str(&format!("{name}: {}", place(n, i + 1))),
+                    Some(n) if !field && !path && !label => out.push_str(&place(n, i + 1)),
                     _ => out.push_str(&name),
                 }
                 out.push(' ');
@@ -561,26 +689,22 @@ impl Crate {
     /// Reads the crate whose root file is `root/lib` and follows its modules.
     pub fn read(root: &Path, lib: &Path) -> Result<Crate, String> {
         let mut c = Crate::default();
-        c.read_file(root, lib, vec![], true)?;
+        c.read_file(root, lib, vec![], true, false)?;
         let parsed = std::mem::take(&mut c.parsed);
-        for (path, _, items, _) in &parsed {
-            c.collect_types(path, items);
+        for m in &parsed {
+            c.collect_types(&m.path, &m.items);
+            c.collect_traits(&m.items);
+            c.modules.push(Module { file: m.file.clone(), path: m.path.clone(), insert_at: m.insert_at, unsure: m.unsure });
         }
-        for (_, _, items, _) in &parsed {
-            c.collect_traits(items);
-        }
-        for (path, file, _, insert_at) in &parsed {
-            c.modules.push(Module { file: file.clone(), path: path.clone(), insert_at: *insert_at });
-        }
-        for (module, (_, _, items, _)) in parsed.iter().enumerate() {
-            c.collect_functions(module, items);
+        for (module, m) in parsed.iter().enumerate() {
+            c.collect_functions(module, &m.items);
         }
         c.refuse_versions();
         c.left_out.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
         Ok(c)
     }
 
-    fn read_file(&mut self, root: &Path, rel: &Path, path: Vec<String>, owns_dir: bool) -> Result<(), String> {
+    fn read_file(&mut self, root: &Path, rel: &Path, path: Vec<String>, owns_dir: bool, unsure: bool) -> Result<(), String> {
         // The generated copy is written to the same relative path, so it must not leave the root.
         let rel = &normal(rel).ok_or_else(|| format!("{}: outside --root", rel.display()))?;
         let full = root.join(rel);
@@ -591,12 +715,15 @@ impl Crate {
         self.sources.insert(rel.to_path_buf(), src);
         let dir = rel.parent().unwrap_or(Path::new("")).to_path_buf();
         let own = if owns_dir { dir.clone() } else { dir.join(rel.file_stem().unwrap_or_default()) };
-        self.walk(root, rel, &dir, &own, path, file.items, None)
+        if compiled_out(&file.attrs) {
+            return Ok(());
+        }
+        self.walk(root, rel, &dir, &own, path, file.items, None, unsure || may_be_missing(&file.attrs))
     }
 
     /// Records the `verus!` items of one module and visits the modules below it.
     #[allow(clippy::too_many_arguments)]
-    fn walk(&mut self, root: &Path, rel: &Path, dir: &Path, own: &Path, path: Vec<String>, items: Vec<Item>, close: Option<usize>) -> Result<(), String> {
+    fn walk(&mut self, root: &Path, rel: &Path, dir: &Path, own: &Path, path: Vec<String>, items: Vec<Item>, close: Option<usize>, mut unsure: bool) -> Result<(), String> {
         let mut verus: Vec<Item> = vec![];
         let mut insert_at = close;
         let mut inner = vec![];
@@ -607,6 +734,7 @@ impl Crate {
                     if compiled_out(&m.attrs) {
                         continue;
                     }
+                    unsure |= may_be_missing(&m.attrs);
                     let end = m.mac.delimiter.span().close().byte_range().start;
                     let f: verus_syn::File = verus_syn::parse2(m.mac.tokens.clone()).map_err(|e| {
                         format!("{}:{}: {e}", rel.display(), e.span().start().line)
@@ -623,19 +751,20 @@ impl Crate {
             }
         }
         if let Some(at) = insert_at {
-            self.parsed.push((path.clone(), rel.to_path_buf(), verus, at));
+            self.parsed.push(Parsed { path: path.clone(), file: rel.to_path_buf(), items: verus, insert_at: at, unsure });
         }
         for (m, in_verus) in inner {
             if compiled_out(&m.attrs) {
                 continue;
             }
+            let unsure = unsure || may_be_missing(&m.attrs);
             let name = m.ident.to_string();
             self.names.modules.insert(name.clone());
             let mut p = path.clone();
             p.push(name.clone());
             if let Some((brace, items)) = m.content {
                 let end = brace.span.close().byte_range().start;
-                self.walk(root, rel, dir, &own.join(&name), p, items, in_verus.then_some(end))?;
+                self.walk(root, rel, dir, &own.join(&name), p, items, in_verus.then_some(end), unsure)?;
                 continue;
             }
             let given = m.attrs.iter().find_map(|a| {
@@ -653,7 +782,7 @@ impl Crate {
                     if root.join(&flat).is_file() { (flat, false) } else { (own.join(&name).join("mod.rs"), true) }
                 }
             };
-            self.read_file(root, &file, p, owns)?;
+            self.read_file(root, &file, p, owns, unsure)?;
         }
         Ok(())
     }
@@ -711,20 +840,20 @@ impl Crate {
                         Fields::Unit => vec![],
                     };
                     let hidden = has_attr(&s.attrs, "external_body");
-                    let inside = fields.iter().map(|f: &(String, Type, bool)| f.1.clone()).collect();
+                    let inside = fields.iter().map(|f: &(String, Type, bool)| f.1.clone()).chain(defaults(&s.generics)).collect();
                     let (_, args, bounds) = s.generics.split_for_impl();
                     let all: Vec<String> = fields.iter().map(|f: &(String, Type, bool)| format!("{}: _", f.0)).collect();
                     let complete = below(&format!(
                         "proof fn gap_fields {} (x: {} {}) {} {{ let {} {{ {} }} = x; }}",
                         s.generics.to_token_stream(), s.ident, args.to_token_stream(), bounds.to_token_stream(), s.ident, all.join(", ")
                     )).and_then(|c| below(&c)).unwrap_or_default();
-                    self.types.insert(s.ident.to_string(), StructInfo { fields: (!hidden).then_some(fields), module: module.to_vec(), parameters: parameters(&s.generics).collect(), inside, complete });
+                    self.types.insert(s.ident.to_string(), StructInfo { fields: (!hidden).then_some(fields), module: module.to_vec(), parameters: looked_at(&s.generics), const_at: const_at(&s.generics), inside, complete });
                 }
                 Item::Enum(e) if !compiled_out(&e.attrs) => {
-                    self.types.insert(e.ident.to_string(), StructInfo { fields: None, module: module.to_vec(), parameters: parameters(&e.generics).collect(), inside: e.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.ty.clone())).collect(), complete: String::new() });
+                    self.types.insert(e.ident.to_string(), StructInfo { fields: None, module: module.to_vec(), parameters: looked_at(&e.generics), const_at: const_at(&e.generics), inside: e.variants.iter().flat_map(|v| v.fields.iter().map(|f| f.ty.clone())).chain(defaults(&e.generics)).collect(), complete: String::new() });
                 }
                 Item::Type(t) if !compiled_out(&t.attrs) => {
-                    self.aliases.insert(t.ident.to_string(), ((*t.ty).clone(), module.to_vec(), parameters(&t.generics).collect()));
+                    self.aliases.insert(t.ident.to_string(), Alias { to: (*t.ty).clone(), module: module.to_vec(), parameters: looked_at(&t.generics), const_at: const_at(&t.generics), defaults: defaults(&t.generics).collect() });
                 }
                 _ => {}
             }
@@ -746,7 +875,7 @@ impl Crate {
         for item in items {
             match item {
                 Item::Fn(f) if !compiled_out(&f.attrs) => {
-                    self.add(module, None, None, &f.attrs, &f.sig);
+                    self.add(module, None, None, &f.attrs, &f.sig, false);
                 }
                 Item::Impl(i) if !compiled_out(&i.attrs) && !external(&i.attrs) => {
                     let tr = i.trait_.as_ref().map(|(_, p, _)| p.clone());
@@ -759,7 +888,7 @@ impl Crate {
                     for ii in &i.items {
                         let ImplItem::Fn(f) = ii else { continue };
                         if !compiled_out(&f.attrs) {
-                            self.add(module, Some((&i.self_ty, header.clone(), &i.generics)), tr.as_ref(), &f.attrs, &f.sig);
+                            self.add(module, Some((&i.self_ty, header.clone(), &i.generics)), tr.as_ref(), &f.attrs, &f.sig, may_be_missing(&i.attrs));
                         }
                     }
                 }
@@ -780,7 +909,7 @@ impl Crate {
         }
     }
 
-    fn add(&mut self, module: usize, owner: Option<(&Type, String, &verus_syn::Generics)>, tr: Option<&verus_syn::Path>, attrs: &[Attribute], sig: &Signature) {
+    fn add(&mut self, module: usize, owner: Option<(&Type, String, &verus_syn::Generics)>, tr: Option<&verus_syn::Path>, attrs: &[Attribute], sig: &Signature, unsure: bool) {
         if !matches!(sig.mode, FnMode::Default | FnMode::Exec(_)) {
             return;
         }
@@ -804,7 +933,9 @@ impl Crate {
             module,
             file,
         };
-        if external(attrs) {
+        if unsure || self.modules[module].unsure || may_be_missing(attrs) {
+            f.verdict = Verdict::CouldNotAsk("whether it exists depends on a cfg".into());
+        } else if external(attrs) {
             f.verdict = Verdict::CouldNotAsk("Verus does not see this function (external)".into());
         } else {
             match self.question(&f, owner, owner_name, tr, sig) {
@@ -830,14 +961,15 @@ impl Crate {
         let here = &self.modules[f.module].path;
         let mut params = vec![];
         let mut inputs = String::new();
-        let mut copied = false;
+        let mut references = HashSet::new();
         let mut pre = HashMap::new();
         let mut now = [HashMap::new(), HashMap::new()];
         let mut parts = vec![];
         let mut checks = vec![];
         let self_ty = owner.as_ref().map(|o| o.0.clone());
-        let mut generics: HashSet<String> = parameters(&sig.generics).collect();
-        generics.extend(owner.iter().flat_map(|o| parameters(o.2)));
+        let all: Vec<_> = std::iter::once(&sig.generics).chain(owner.iter().map(|o| o.2)).collect();
+        let (generics, mut bounds) = from_outside(&all, &self.names, here);
+        checks.append(&mut bounds);
 
         for arg in &sig.inputs {
             let name = arg_name(arg).ok_or("a parameter is a pattern")?;
@@ -865,19 +997,23 @@ impl Crate {
             if walk.has_pointer {
                 return Err("a parameter has a raw pointer: the memory behind it is not compared".into());
             }
-            if let (Some(t), false) = (walk.unknown, by_mut) {
-                return Err(format!("the input {name} could hold a mutable reference: the tool cannot see into {t}"));
+            if let Some(t) = walk.unknown {
+                return Err(format!("something could change through {name}: the tool cannot see into {t}"));
+            }
+            let nothing = self.names.of(&self.resolve(&inner, &self_ty)).and_then(|n| self.types.get(&n)).and_then(|i| i.fields.as_ref()).is_some_and(|f| f.is_empty());
+            if by_mut && nothing {
+                return Err(format!("{name} has no fields, so a change through it cannot be compared"));
             }
             checks.append(&mut walk.checks);
             let base = format!("gap_in_{name}");
             inputs.push_str(&format!("{base}, "));
-            copied |= by_mut;
             if by_mut {
                 params.push(format!("{base}_pre: &{shown}"));
-                pre.insert(name.clone(), format!("{base}_pre"));
+                pre.insert(name.clone(), format!("&{base}_pre"));
+                references.insert(name.clone());
                 for (k, n) in now.iter_mut().enumerate() {
                     params.push(format!("{base}_post{}: &{shown}", k + 1));
-                    n.insert(name.clone(), format!("{base}_post{}", k + 1));
+                    n.insert(name.clone(), format!("&{base}_post{}", k + 1));
                 }
                 self.parts(&inner, &self_ty, here, &format!("{name} afterwards"), &format!("(*{base}_post1)"), &format!("(*{base}_post2)"), &mut parts);
             } else {
@@ -926,7 +1062,7 @@ impl Crate {
         if tr.is_some() && !owner_name.as_ref().is_some_and(|n| self.types.contains_key(n)) {
             return Err("trait implementation for a type of another crate".into());
         }
-        if copied {
+        if !references.is_empty() {
             if tr.is_some() {
                 return Err("a trait function with a &mut argument".into());
             }
@@ -935,7 +1071,7 @@ impl Crate {
             let mut before = now[0].clone();
             before.extend(pre.clone());
             let copy = |c: &verus_syn::Specification, now: &HashMap<String, String>| {
-                c.exprs.iter().try_for_each(|e| plain::clause(e, &names)).map_err(|e| format!("the contract contains {e}"))?;
+                c.exprs.iter().try_for_each(|e| plain::clause(e, &plain::Names { renamed: &names, references: &references })).map_err(|e| format!("the contract contains {e}"))?;
                 rename(&as_written(src, &c.exprs)?, &pre, now)
             };
             if let Some(r) = &sig.spec.requires {
@@ -981,7 +1117,7 @@ impl Crate {
 
     /// Follows a type through aliases and fields, and notes what the compiler has to confirm.
     /// `here` is the module the type is written in, `generics` are the parameters it can use.
-    fn walk_type(&self, ty: &Type, here: &[String], self_ty: &Option<Type>, generics: &HashSet<String>, w: &mut Walk) {
+    fn walk_type(&self, ty: &Type, here: &[String], self_ty: &Option<Type>, generics: &Parameters, w: &mut Walk) {
         let next = |t: &Type, w: &mut Walk| self.walk_type(t, here, self_ty, generics, w);
         match ty {
             Type::Paren(t) => next(&t.elem, w),
@@ -1002,13 +1138,20 @@ impl Crate {
             // Also behind a `&`: the memory it points to can change.
             Type::Ptr(_) => w.has_pointer = true,
             Type::Path(p) => {
-                type_args(ty).iter().for_each(|a| next(a, w));
                 let single = p.qself.is_none() && p.path.segments.len() == 1;
-                if single && generics.contains(&last_name(&p.path)) {
+                if let (true, Some(harmless)) = (single, generics.get(&last_name(&p.path))) {
+                    if !harmless {
+                        w.unknown = Some(format!("the type parameter {}", last_name(&p.path)));
+                    }
                     return;
                 }
-                let name = self.names.of(ty);
-                let n = name.clone().unwrap_or_default();
+                let n = self.names.of(ty).unwrap_or_default();
+                let const_at = self.types.get(&n).map(|t| &t.const_at).or(self.aliases.get(&n).map(|a| &a.const_at));
+                for (i, a) in given_args(ty).iter().enumerate() {
+                    if let (Some(a), false) = (a, const_at.is_some_and(|c| c.get(i) == Some(&true))) {
+                        next(a, w);
+                    }
+                }
                 if n == "Self" {
                     if let (Some(t), true) = (self_ty, w.seen.insert((n, w.shared))) {
                         self.walk_type(t, here, &None, generics, w);
@@ -1017,10 +1160,10 @@ impl Crate {
                     if single && !std.is_empty() {
                         w.checks.push(name_check(here, &p.path, std));
                     }
-                } else if let Some((to, module, own)) = self.aliases.get(&n) {
-                    w.checks.push(name_check(here, &p.path, &crate_path(module, &n)));
+                } else if let Some(a) = self.aliases.get(&n) {
+                    w.checks.push(name_check(here, &p.path, &crate_path(&a.module, &n)));
                     if w.seen.insert((n, w.shared)) {
-                        self.walk_type(to, module, &None, own, w);
+                        std::iter::once(&a.to).chain(&a.defaults).for_each(|t| self.walk_type(t, &a.module, &None, &a.parameters, w));
                     }
                 } else if let Some(info) = self.types.get(&n) {
                     w.checks.push(name_check(here, &p.path, &crate_path(&info.module, &n)));
@@ -1034,12 +1177,13 @@ impl Crate {
                         }
                         info.inside.iter().for_each(|t| self.walk_type(t, &info.module, &None, &info.parameters, w));
                     }
-                } else if !w.shared && !(single && (PLAIN.contains(&n.as_str()) || self.names.consts.contains(&n))) {
+                } else if single && PLAIN.contains(&n.as_str()) {
+                    w.checks.push(name_check(here, &p.path, &plain_path(&n)));
+                } else {
                     w.unknown = Some(ty.to_token_stream().to_string());
                 }
             }
-            _ if !w.shared => w.unknown = Some(ty.to_token_stream().to_string()),
-            _ => {}
+            _ => w.unknown = Some(ty.to_token_stream().to_string()),
         }
     }
 
@@ -1083,7 +1227,7 @@ impl Crate {
                 Type::Group(g) => (*g.elem).clone(),
                 _ => match self.names.of(&t) {
                     Some(n) if n == "Self" && self_ty.is_some() => self_ty.clone().unwrap(),
-                    Some(n) if self.aliases.contains_key(&n) => self.aliases[&n].0.clone(),
+                    Some(n) if self.aliases.contains_key(&n) => self.aliases[&n].to.clone(),
                     _ => return t,
                 },
             };
@@ -1126,11 +1270,12 @@ impl Crate {
         }
         let elements = |e: &Type| {
             if !self.has_sequence(e, self_ty, &mut HashSet::new()) {
-                return format!("{a}@ =~= {b}@");
+                return format!("{} =~= {}", view(a), view(b));
             }
             let i = format!("gap_i{depth}");
-            let inner = self.equal(e, self_ty, here, &format!("{a}@[{i}]"), &format!("{b}@[{i}]"), depth + 1);
-            format!("({a}@.len() == {b}@.len() && forall|{i}: int| #![trigger {a}@[{i}]] #![trigger {b}@[{i}]] 0 <= {i} < {a}@.len() ==> ({inner}))")
+            let (a, b) = (view(a), view(b));
+            let inner = self.equal(e, self_ty, here, &format!("{a}[{i}]"), &format!("{b}[{i}]"), depth + 1);
+            format!("({a}.len() == {b}.len() && forall|{i}: int| #![trigger {a}[{i}]] #![trigger {b}[{i}]] 0 <= {i} < {a}.len() ==> ({inner}))")
         };
         match &t {
             Type::Array(x) => elements(&x.elem),
@@ -1145,7 +1290,7 @@ impl Crate {
                 let args = type_args(&t);
                 match (n.as_str(), args.as_slice()) {
                     ("Vec", [e, ..]) => elements(e),
-                    ("String" | "str", _) => format!("{a}@ =~= {b}@"),
+                    ("String" | "str", _) => format!("{} =~= {}", view(a), view(b)),
                     ("Option", [e]) => format!(
                         "(({a} is Some) == ({b} is Some)) && ({a} is Some ==> ({}))",
                         self.equal(e, self_ty, here, &format!("{a}->Some_0"), &format!("{b}->Some_0"), depth + 1)
@@ -1182,7 +1327,7 @@ impl Crate {
             if asked.is_empty() && checks.is_empty() {
                 continue;
             }
-            let mut lines = vec![(String::new(), None), (format!("mod {GAP_MODULE} {{"), None), ("#[allow(unused_imports)] use super::*;".to_string(), None)];
+            let mut lines = vec![(String::new(), None), (format!("mod {GAP_MODULE} {{"), None), ("#[allow(unused_imports)] use super::*; #[allow(unused_imports)] use ::vstd as gap_vstd;".to_string(), None)];
             for k in checks {
                 let c = &self.checks[k];
                 lines.push((format!("mod gap_check_{k} {{ #[allow(unused_imports)] use super::super::*; {} }}", c.code), Some(Origin::Check(k))));
@@ -1310,6 +1455,11 @@ fn normal(p: &Path) -> Option<PathBuf> {
         }
     }
     Some(out)
+}
+
+/// `a@` could mean a `view` of the crate itself. No leading `::`: `#![trigger ::vstd` would read as one path.
+fn view(a: &str) -> String {
+    format!("gap_vstd::view::View::view(&{a})")
 }
 
 fn public(v: &Visibility) -> bool {

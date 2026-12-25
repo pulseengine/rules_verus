@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
 use vstd::prelude::*;
 
-// Contracts whose words mean something else a few lines away. Each looks exact there.
+// Contracts whose words mean something else a few lines away. Each seems to fix the result there.
 verus! {
 
 pub spec const LIMIT: u64 = 10;
@@ -17,7 +17,7 @@ pub fn chain(x: &mut u32, strict: bool, len: u32) -> (r: bool)
         r ==> strict ==> len < 100
 { *x = 0; !strict || len < 100 }
 
-// expect: exact
+// expect: no second outcome found
 pub fn chain_exact(x: &mut u32, a: bool, b: bool) -> (r: bool)
     ensures
         *x == (if a { 1u32 } else { 2u32 }),
@@ -27,10 +27,10 @@ pub fn chain_exact(x: &mut u32, a: bool, b: bool) -> (r: bool)
 // expect: not asked
 pub fn store(p: *mut u32) -> (r: bool) ensures r { true }
 
-// expect: exact
+// expect: no second outcome found
 pub fn with_macro(x: u32) -> (r: Vec<u32>) ensures r@ == seq![x] { let mut v = Vec::new(); v.push(x); assert(v@ =~= seq![x]); v }
 
-// expect: exact
+// expect: no second outcome found
 pub fn generic<T: Copy>(x: T) -> (r: T) ensures r == x { x }
 
 // expect: open result
